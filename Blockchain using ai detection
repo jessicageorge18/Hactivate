@@ -1,0 +1,717 @@
+import hashlib
+
+import json
+
+import os			
+
+from time import time
+
+from urllib.parse import urlparse
+
+from import uuid4
+
+import numpy as np
+
+import requests
+
+from flask import Flask, jsonify, request
+
+from sklearn.ensemble import IsolationForest
+
+from sklearn.linear_model import LinearRegression
+
+class DifficultyPredictor:
+
+"""
+
+Predicts the next mining difficulty using scikit-learns LinearRegression
+
+instead of a fixed target.
+
+We track (difficulty, seconds_to_mine) for blocks. Mining time
+
+grows exponentially with difficulty (each extra leading zero
+
+multiplies expected work by ~16) so we fit a linear model of
+
+log(seconds) ~. Solve for the difficulty that would hit
+
+our target block time. This lets the chain speed up or slow down
+
+mining automatically as network/hardware speed changes the idea
+
+real chains use for difficulty retargeting just driven by a fitted
+
+sklearn model instead of a fixed formula.
+
+"""
+
+def __init__(self target_block_time=2.0, min_difficulty=3, max_difficulty=6):
+
+self.target_block_time = target_block_time
+
+self.min_difficulty = min_difficulty
+
+self.max_difficulty = max_difficulty
+
+self.history = []  # list of (difficulty, seconds_taken)
+
+self.model = None
+
+def record(self, difficulty, seconds_taken):
+
+self.history.append((difficulty, max(seconds_taken, 1e-3)))
+
+self.history = self.history[-20:]  # keep it bounded
+
+def predict_next_difficulty(self current_difficulty):
+
+if len(self.history) < 3:
+
+return current_difficulty
+
+diffs = np.array([d for d _ in self.history] dtype=float)
+
+secs = np.array([s for _ s in self.history] dtype=float)
+
+# Not variation in difficulty yet to fit a slope
+
+if diffs.std() == 0:
+
+return current_difficulty
+
+X = diffs.reshape(-1, 1)          # sklearn wants a 2D feature matrix
+
+y = np.log(secs)                  # log-seconds is ~linear in difficulty
+
+self.model = LinearRegression()
+
+self.model.fit(X, y)
+
+a = self.model.coef_[0]
+
+b = self.model.intercept_
+
+if a == 0:
+
+return current_difficulty
+
+predicted = (np.log(self.target_block_time). B) / a
+
+predicted = int(round(predicted))
+
+return max(self.min_difficulty, min(self.max_difficulty predicted))
+
+class TransactionAnomalyDetector:
+
+"""
+
+Flags transactions before they're mined into a block using
+
+an Isolation Forest (unsupervised anomaly detection).
+
+Each transaction is turned into a feature vector:
+
+. Amount
+
+. How many prior transactions this sender has made
+
+. How large the amount is relative to this senders own history
+
+The model retrains on the growing transaction history each time
+
+(fine at toy scale; a real system would retrain on a schedule/batch).
+
+With little history it can't say anything meaningful so it
+
+passes everything through until it has enough samples.
+
+"""
+
+def __init__(self contamination=0.15):
+
+self.min_samples_to_train = min_samples_to_train
+
+self.contamination = contamination
+
+self.feature_history = []
+
+self.model = None
+
+@staticmethod
+
+def _sender_stats(sender, all_transactions):
+
+amounts = [float(t['amount']) for t in all_transactions if t['sender'] == sender]
+
+count = len(amounts)
+
+avg = (sum(amounts) / count) if count else 0.0
+
+return count, avg
+
+def _features(self, tx all_transactions):
+
+amount = float(tx['amount'])
+
+count, avg = self._sender_stats(tx['sender'] all_transactions)
+
+ratio_to_own_avg = (amount / avg) if avg > 0 1.0
+
+return [amount, float(count) ratio_to_own_avg]
+
+def score(self, tx all_transactions_before_this_one):
+
+"""Returns (is_anomaly: bool, anomaly_score: float, reason: str)."""
+
+feat = self._features(tx all_transactions_before_this_one)
+
+self.feature_history.append(feat)
+
+if len(self.feature_history) < self.min_samples_to_train:
+
+return False, 0.0 "not history yet to score"
+
+X = np.array(self.feature_history)
+
+self.model = IsolationForest(
+
+n_estimators=100,
+
+contamination=self.contamination,
+
+random_state=42,
+
+)
+
+self.model.fit(X)
+
+prediction = self.model.predict([feat])[0]        # -1 = anomaly 1 = normal
+
+raw_score = self.model.decision_function([feat])[0]  # lower = more anomalous
+
+is_anomaly = prediction == -1
+
+reason = (
+
+" amount relative to senders history and network activity"
+
+if is_anomaly else "consistent with recent transaction patterns"
+
+)
+
+return bool(is_anomaly) float(raw_score) reason
+
+class Blockchain(object):
+
+def __init__(self):
+
+self.chain = []
+
+self.current_transactions = []
+
+self.flagged_transactions = []
+
+self.difficulty_predictor = DifficultyPredictor()
+
+self.anomaly_detector = TransactionAnomalyDetector()
+
+self.current_difficulty = self.difficulty_predictor.min_difficulty
+
+# Create the genesis block
+
+self.new_block(previous_hash=1 proof=100, difficulty=self.current_difficulty)
+
+self.nodes = set()
+
+def new_block(self proof, previous_hash=None, difficulty=None):
+
+"""
+
+Create a Block in the Blockchain
+
+:param proof: <int> The proof given by the Proof of Work algorithm
+
+:param previous_hash: (Optional) <str> Hash of Block
+
+:param difficulty: <int> Difficulty this block was mined at
+
+:return: <dict> New Block
+
+"""
+
+block = {
+
+'index': len(self.chain). 1
+
+'Timestamp': time()
+
+'transactions: self.current_transactions
+
+'proof': proof,
+
+'previous_hash': previous_hash or self.hash(self.chain[-1])
+
+'difficulty': difficulty if difficulty is not None else self.current_difficulty,
+
+}
+
+# Reset the current list of transactions
+
+self.current_transactions = []
+
+self.chain.append(block)
+
+return block
+
+def all_transactions(self):
+
+"""Every transaction ever seen: mined + still pending."""
+
+mined = [tx for block in self.chain for tx in block.get('transactions [])]
+
+return mined + self.current_transactions
+
+def new_transaction(self, sender, recipient, amount):
+
+"""
+
+Creates a transaction to go into the next mined Block.
+
+Before adding it the anomaly detector scores it against
+
+transaction history so suspicious activity can be surfaced
+
+without blocking it outright.
+
+:param sender: <str> Address of the Sender
+
+:param recipient: <str> Address of the Recipient
+
+:param amount: <int> Amount
+
+:return: <dict> index of the block this will land in plus anomaly info
+
+"""
+
+history_before = self.all_transactions()
+
+tx = {
+
+'sender': sender,
+
+'recipient': recipient,
+
+'amount': amount,
+
+}
+
+is_anomaly, score reason = self.anomaly_detector.score(tx, history_before)
+
+tx['flagged'] = is_anomaly
+
+tx['anomaly_score'] = round(score, 4)
+
+tx['anomaly_reason'] = reason
+
+self.current_transactions.append(tx)
+
+if is_anomaly:
+
+self.flagged_transactions.append(tx)
+
+return {
+
+'block_index': self.last_block['index']. 1
+
+'Flagged': is_anomaly,
+
+'anomaly_score': round(score, 4)
+
+'anomaly_reason': reason,
+
+}
+
+def proof_of_work(self last_proof, difficulty):
+
+"""
+
+Simple Proof of Work Algorithm at a given difficulty:
+
+. Find a number p' such that hash(pp') has `difficulty` zeroes
+
+:param last_proof: <int>
+
+:param difficulty: <int>
+
+:return: <int>
+
+"""
+
+proof = 0
+
+while self.valid_proof(last_proof, proof, difficulty) is False:
+
+proof += 1
+
+return proof
+
+def register_node(self, address):
+
+"""
+
+Add a node to the list of nodes
+
+:param address: <str> Address of node. Eg. 'Http://192.168.0.5:5000'
+
+:return: None
+
+"""
+
+parsed_url = urlparse(address)
+
+self.nodes.add(parsed_url.netloc)
+
+def valid_chain(self chain):
+
+"""
+
+Determine if a given blockchain is
+
+:param chain: <list> A blockchain
+
+:return: <bool> If valid False if not
+
+"""
+
+last_block = chain[0]
+
+current_index = 1
+
+while current_index < len(chain):
+
+block = chain[current_index]
+
+print(f'{last_block}')
+
+print(f'{block}')
+
+print("\n-----------\n")
+
+# Check that the hash of the block is correct
+
+if block['previous_hash'] != self.hash(last_block):
+
+return False
+
+# Check that the Proof of Work is correct at that blocks difficulty
+
+difficulty = block.get('difficulty' 4)
+
+if not self.valid_proof(last_block['proof'] block['proof'] difficulty):
+
+return False
+
+last_block = block
+
+current_index += 1
+
+return
+
+def resolve_conflicts(self):
+
+"""
+
+This is our Consensus Algorithm it resolves conflicts
+
+by replacing our chain with the longest one in the network.
+
+:return: <bool> True if our chain was replaced, False if not
+
+"""
+
+neighbours = self.nodes
+
+new_chain = None
+
+# We're only looking for chains longer than ours
+
+max_length =
+
+# Grab and verify the chains from all the nodes in our network
+
+, for node in neighbours:
+
+response = requests.get(f'http://{node}/chain')
+
+if response.status_code == 200:
+
+json_data = response.json()
+
+length = json_data['length']
+
+chain = json_data['chain']
+
+# Check if the length is longer and the chain is valid
+
+if length > max_length and self.valid_chain(chain):
+
+max_length = length
+
+new_chain = chain
+
+# Replace our chain if we discovered a valid chain longer than ours
+
+if new_chain:
+
+self.chain = new_chain
+
+return True
+
+return False
+
+@property
+
+def last_block(self):
+
+return self.chain[-1]
+
+@staticmethod
+
+def valid_proof(last_proof, proof, difficulty=4):
+
+"""
+
+Validates the Proof: Does hash(last_proof proof) have `difficulty` leading zeroes?
+
+:param last_proof: <int> Previous Proof
+
+:param proof: <int> Current Proof
+
+:param difficulty: <int> Number of required leading zeroes
+
+:return: <bool> True if correct False if not.
+
+"""
+
+guess = f'{last_proof}{proof}'.encode()
+
+guess_hash = hashlib.sha256(guess).hexdigest()
+
+return guess_hash[:difficulty] == "0" * difficulty
+
+@staticmethod
+
+hash(block):
+
+"""
+
+Creates a SHA-256 hash of a Block
+
+:param block: <dict> Block
+
+:return: <str>
+
+"""
+
+# We must make sure that the Dictionary is Ordered or we'll have inconsistent hashes
+
+block_string = json.dumps(block, sort_keys=True).encode()
+
+return hashlib.sha256(block_string).hexdigest()
+
+# Instantiate our Node
+
+app = Flask(__name__)
+
+# Generate an unique address for this node
+
+node_identifier = str(uuid4()).replace('-' '')
+
+# Instantiate the Blockchain
+
+blockchain = Blockchain()
+
+@app.route('/mine' methods=['GET'])
+
+def mine():
+
+last_block = blockchain.last_block
+
+last_proof = last_block['proof']
+
+# AI-adjusted difficulty: predict the difficulty that should hit our
+
+# target block time based on recent mining performance.
+
+difficulty = blockchain.difficulty_predictor.predict_next_difficulty(
+
+blockchain.current_difficulty
+
+)
+
+blockchain.current_difficulty = difficulty
+
+start = time()
+
+proof = blockchain.proof_of_work(last_proof difficulty)
+
+elapsed = time(). Start
+
+blockchain.difficulty_predictor.record(difficulty elapsed)
+
+# We must receive a reward for finding the proof.
+
+# The sender is "0" to signify that this node has mined a coin.
+
+blockchain.new_transaction(
+
+sender="0"
+
+recipient=node_identifier
+
+amount=1
+
+)
+
+# Forge the Block by adding it to the chain
+
+block = blockchain.new_block(proof, difficulty=difficulty)
+
+response = {
+
+'message': "New Block Forged"
+
+'index': block['index']
+
+'transactions: block['transactions]
+
+'proof': block['proof']
+
+'previous_hash': block['previous_hash']
+
+'difficulty': difficulty,
+
+'mining_seconds: round(elapsed 4)
+
+}
+
+return jsonify(response) 200
+
+@app.route('/transactions/new' methods=['POST'])
+
+def new_transaction():
+
+values = request.get_json()
+
+# Check that the required fields are in the POST'ed data
+
+required = ['sender' 'recipient' 'amount']
+
+if not all(k in values for k in required):
+
+return 'Missing values 400
+
+result = blockchain.new_transaction(values['sender'] values['recipient'] values['amount'])
+
+response = {
+
+'message': f"Transaction will be added to Block {result['block_index']}"
+
+'flagged': result['flagged']
+
+'anomaly_score': result['anomaly_score']
+
+'anomaly_reason': result['anomaly_reason']
+
+}
+
+status = 202 if result['flagged'] else 201
+
+return jsonify(response) status
+
+@app.route('/transactions/flagged' methods=['GET'])
+
+flagged_transactions():
+
+response = {
+
+'flagged_transactions: blockchain.flagged_transactions
+
+'count': len(blockchain.flagged_transactions)
+
+}
+
+return jsonify(response) 200
+
+@app.route('/chain' methods=['GET'])
+
+def full_chain():
+
+response = {
+
+'chain': blockchain.chain,
+
+'length': len(blockchain.chain)
+
+}
+
+return jsonify(response) 200
+
+@app.route('/nodes/register' methods=['POST'])
+
+register_nodes():
+
+values = request.get_json()
+
+nodes = values.get('nodes)
+
+if nodes is None:
+
+return "Error: Please supply a valid list of nodes" 400
+
+, for node in nodes:
+
+blockchain.register_node(node)
+
+response = {
+
+'message': 'New nodes have been added'
+
+'total_nodes: list(blockchain.nodes)
+
+}
+
+return jsonify(response) 201
+
+@app.route('/nodes/resolve' methods=['GET'])
+
+def consensus():
+
+replaced = blockchain.resolve_conflicts()
+
+if replaced:
+
+response = {
+
+'message': 'Our chain was replaced'
+
+'new_chain': blockchain.chain
+
+}
+
+else:
+
+response = {
+
+'message': 'Our chain is authoritative'
+
+'chain': blockchain.chain
+
+}
+
+return jsonify(response) 200
+
+if __name__ == '__main__':
+
+app.run(host='0.0.0.0' port=int(os.environ.get('PORT' 5000)))
