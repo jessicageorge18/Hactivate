@@ -1,0 +1,695 @@
+import hashlib
+import ipaddress
+import json
+import logging
+import os
+import secrets
+import socket
+import threading
+import time as time_module
+from collections import defaultdict, deque
+from functools import wraps
+from time import time
+from urllib.parse import urlparse
+from uuid import uuid4
+
+import numpy as np
+import requests
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from flask import Flask, abort, jsonify, request
+from sklearn.ensemble import IsolationForest
+from sklearn.linear_model import LinearRegression
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger("blockchain")
+
+
+# ===========================================================================
+# Crypto: wallet keypairs, addresses, and transaction signing
+#
+# SECURITY FIX (critical): the original code accepted `sender` as a bare
+# string with nothing to prove the caller actually controlled that identity.
+# Anyone could POST /transactions/new claiming to be "alice" and move her
+# funds. Every non-coinbase transaction must now be signed with an ECDSA
+# (secp256k1 -- the same curve Bitcoin uses) private key, and the sender
+# "address" is derived from the corresponding public key, so forging a
+# transaction requires the private key, not just knowledge of a name.
+# ===========================================================================
+
+CURVE = ec.SECP256K1()
+
+
+def generate_keypair():
+    """Create a new wallet. Returns (private_key_pem, public_key_pem, address).
+    The private key never leaves the caller in a real deployment -- this
+    helper exists for demos/tests, not as a custodial key store."""
+    private_key = ec.generate_private_key(CURVE)
+    public_key = private_key.public_key()
+
+    priv_pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode()
+    pub_pem = public_key.public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode()
+    return priv_pem, pub_pem, derive_address(pub_pem)
+
+
+def derive_address(public_key_pem):
+    """A wallet address is a hash of its public key (same idea real
+    cryptocurrencies use), so the address doesn't leak the raw key."""
+    return hashlib.sha256(public_key_pem.encode()).hexdigest()[:40]
+
+
+def _tx_signing_payload(sender, recipient, amount):
+    """Canonical, deterministic bytes that get signed and verified. Every
+    field that must not be tamperable after signing has to be in here."""
+    payload = json.dumps({"sender": sender, "recipient": recipient, "amount": amount}, sort_keys=True)
+    return payload.encode()
+
+
+def sign_transaction(private_key_pem, sender, recipient, amount):
+    private_key = serialization.load_pem_private_key(private_key_pem.encode(), password=None)
+    signature = private_key.sign(_tx_signing_payload(sender, recipient, amount), ec.ECDSA(hashes.SHA256()))
+    return signature.hex()
+
+
+def verify_transaction_signature(sender, recipient, amount, signature_hex, public_key_pem):
+    """Two checks, both required:
+      1. The claimed sender address matches this public key (stops signing
+         with your own key while claiming to be someone else).
+      2. The signature is valid for this exact (sender, recipient, amount).
+    """
+    if derive_address(public_key_pem) != sender:
+        return False
+    try:
+        public_key = serialization.load_pem_public_key(public_key_pem.encode())
+        public_key.verify(
+            bytes.fromhex(signature_hex),
+            _tx_signing_payload(sender, recipient, amount),
+            ec.ECDSA(hashes.SHA256()),
+        )
+        return True
+    except (InvalidSignature, ValueError, TypeError):
+        return False
+
+
+# ===========================================================================
+# SSRF guard for node registration
+#
+# SECURITY FIX (high): resolve_conflicts() makes outbound requests.get() to
+# every registered node. Without validation, an attacker could register an
+# internal-only address (a cloud metadata endpoint, an admin panel on the
+# private network, localhost services) and use this node as a proxy to
+# reach it. We resolve the hostname and reject anything that lands in a
+# private/loopback/link-local/reserved range.
+# ===========================================================================
+
+def is_safe_node_address(netloc):
+    hostname = netloc.split(":")[0]
+    try:
+        infos = socket.getaddrinfo(hostname, None)
+    except socket.gaierror:
+        logger.warning("Refusing to register node %s: could not resolve host", netloc)
+        return False
+
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            logger.warning("Refusing to register node %s: resolves to disallowed address %s", netloc, ip)
+            return False
+    return True
+
+
+# ===========================================================================
+# API-key auth for node-operator endpoints
+#
+# SECURITY FIX (high): /mine, /nodes/register, /nodes/resolve had no auth
+# at all -- anyone reaching this process could burn its CPU mining, rewrite
+# its peer list, or force chain resolution. These are node-operator actions,
+# not end-user actions (submitting a signed transaction still needs no
+# API key -- that's protected by the signature check instead).
+# ===========================================================================
+
+NODE_API_KEY = os.environ.get("NODE_API_KEY") or secrets.token_hex(16)
+if not os.environ.get("NODE_API_KEY"):
+    logger.warning(
+        "NODE_API_KEY not set. Generated a temporary key for this run: %s "
+        "(set NODE_API_KEY explicitly in production -- this one resets on restart)",
+        NODE_API_KEY,
+    )
+
+
+def require_api_key(f):
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        supplied = request.headers.get("X-API-Key", "")
+        if not secrets.compare_digest(supplied, NODE_API_KEY):
+            abort(401, description="Missing or invalid X-API-Key header")
+        return f(*args, **kwargs)
+
+    return wrapper
+
+
+# ===========================================================================
+# Simple in-memory rate limiting
+#
+# SECURITY FIX (medium): nothing stopped a client from hammering /mine
+# (expensive CPU work) or /transactions/new (retrains the anomaly model on
+# every call). This is a basic fixed-window limiter per client IP -- fine
+# for a single-process demo; a real deployment would do this at a proxy/gateway.
+# ===========================================================================
+
+class RateLimiter:
+    def __init__(self, max_calls, period_seconds):
+        self.max_calls = max_calls
+        self.period = period_seconds
+        self.calls = defaultdict(deque)
+        self.lock = threading.Lock()
+
+    def allow(self, key):
+        now = time_module.time()
+        with self.lock:
+            q = self.calls[key]
+            while q and now - q[0] > self.period:
+                q.popleft()
+            if len(q) >= self.max_calls:
+                return False
+            q.append(now)
+            return True
+
+
+mine_limiter = RateLimiter(max_calls=5, period_seconds=60)
+tx_limiter = RateLimiter(max_calls=30, period_seconds=60)
+
+
+def rate_limited(limiter):
+    def decorator(f):
+        @wraps(f)
+        def wrapper(*args, **kwargs):
+            key = request.remote_addr or "unknown"
+            if not limiter.allow(key):
+                abort(429, description="Rate limit exceeded, try again shortly")
+            return f(*args, **kwargs)
+
+        return wrapper
+
+    return decorator
+
+
+# ===========================================================================
+# ML: adaptive mining difficulty (sklearn LinearRegression)
+# ===========================================================================
+
+class DifficultyPredictor:
+    """
+    Predicts the next mining difficulty using scikit-learn's LinearRegression
+    instead of a fixed target.
+
+    We track (difficulty, seconds_to_mine) for recent blocks. Mining time
+    grows roughly exponentially with difficulty (each extra leading zero
+    multiplies expected work by ~16), so we fit a linear model of
+    log(seconds) ~ difficulty and solve for the difficulty that would hit
+    our target block time.
+    """
+
+    def __init__(self, target_block_time=2.0, min_difficulty=3, max_difficulty=6):
+        self.target_block_time = target_block_time
+        self.min_difficulty = min_difficulty
+        self.max_difficulty = max_difficulty
+        self.history = []  # list of (difficulty, seconds_taken)
+        self.model = None
+
+    def record(self, difficulty, seconds_taken):
+        self.history.append((difficulty, max(seconds_taken, 1e-3)))
+        self.history = self.history[-20:]
+
+    def predict_next_difficulty(self, current_difficulty):
+        if len(self.history) < 3:
+            return current_difficulty
+
+        diffs = np.array([d for d, _ in self.history], dtype=float)
+        secs = np.array([s for _, s in self.history], dtype=float)
+
+        if diffs.std() == 0:
+            return current_difficulty
+
+        X = diffs.reshape(-1, 1)
+        y = np.log(secs)
+
+        self.model = LinearRegression()
+        self.model.fit(X, y)
+
+        a = self.model.coef_[0]
+        b = self.model.intercept_
+        if a == 0:
+            return current_difficulty
+
+        predicted = int(round((np.log(self.target_block_time) - b) / a))
+        return max(self.min_difficulty, min(self.max_difficulty, predicted))
+
+
+# ===========================================================================
+# ML: transaction anomaly detection (sklearn IsolationForest)
+# ===========================================================================
+
+class TransactionAnomalyDetector:
+    """
+    Flags unusual transactions before they're mined, using an Isolation
+    Forest (unsupervised anomaly detection).
+
+    NOTE on limitations (intentionally left as-is, not "fixed"):
+    this model retrains on live, caller-influenced transaction history. An
+    attacker who can submit many transactions (even signed, legitimate
+    ones -- signing proves identity, not good intent) can gradually shift
+    what looks "normal" and slip a large transfer through once the
+    baseline has moved. Flagging here is a monitoring signal to route
+    things to human review, not a hard security boundary on its own.
+    """
+
+    def __init__(self, min_samples_to_train=8, contamination=0.15):
+        self.min_samples_to_train = min_samples_to_train
+        self.contamination = contamination
+        self.feature_history = []
+        self.model = None
+
+    @staticmethod
+    def _sender_stats(sender, all_transactions):
+        amounts = [float(t["amount"]) for t in all_transactions if t["sender"] == sender]
+        count = len(amounts)
+        avg = (sum(amounts) / count) if count else 0.0
+        return count, avg
+
+    def _features(self, tx, all_transactions):
+        amount = float(tx["amount"])
+        count, avg = self._sender_stats(tx["sender"], all_transactions)
+        ratio_to_own_avg = (amount / avg) if avg > 0 else 1.0
+        return [amount, float(count), ratio_to_own_avg]
+
+    def score(self, tx, all_transactions_before_this_one):
+        feat = self._features(tx, all_transactions_before_this_one)
+        self.feature_history.append(feat)
+
+        if len(self.feature_history) < self.min_samples_to_train:
+            return False, 0.0, "not enough history yet to score"
+
+        X = np.array(self.feature_history)
+        self.model = IsolationForest(n_estimators=100, contamination=self.contamination, random_state=42)
+        self.model.fit(X)
+
+        prediction = self.model.predict([feat])[0]
+        raw_score = self.model.decision_function([feat])[0]
+        is_anomaly = prediction == -1
+
+        reason = (
+            "unusual amount relative to sender's history and network activity"
+            if is_anomaly
+            else "consistent with recent transaction patterns"
+        )
+        return bool(is_anomaly), float(raw_score), reason
+
+
+# ===========================================================================
+# Blockchain
+# ===========================================================================
+
+class Blockchain(object):
+    MAX_TRANSACTION_AMOUNT = 1_000_000  # sanity bound; tune per real use case
+
+    def __init__(self):
+        self.chain = []
+        self.current_transactions = []
+        self.flagged_transactions = []   # audit log: every tx ever flagged
+        self.pending_review = []         # actionable queue: flagged + not yet approved
+
+        # SECURITY FIX (medium): the original code had zero synchronization
+        # around shared mutable state, so concurrent requests to /mine or
+        # /transactions/new could interleave and corrupt the mempool or
+        # produce inconsistent blocks. Flask's dev server can be threaded.
+        self.lock = threading.Lock()
+
+        self.difficulty_predictor = DifficultyPredictor()
+        self.anomaly_detector = TransactionAnomalyDetector()
+        self.current_difficulty = self.difficulty_predictor.min_difficulty
+
+        self.new_block(previous_hash=1, proof=100, difficulty=self.current_difficulty)
+
+        self.nodes = set()
+
+    def new_block(self, proof, previous_hash=None, difficulty=None):
+        with self.lock:
+            block = {
+                "index": len(self.chain) + 1,
+                "timestamp": time(),
+                "transactions": self.current_transactions,
+                "proof": proof,
+                "previous_hash": previous_hash or self.hash(self.chain[-1]),
+                "difficulty": difficulty if difficulty is not None else self.current_difficulty,
+            }
+            self.current_transactions = []
+            self.chain.append(block)
+            return block
+
+    def all_transactions(self):
+        """Every transaction seen: mined + pending mempool + held for review."""
+        mined = [tx for block in self.chain for tx in block.get("transactions", [])]
+        return mined + self.current_transactions + self.pending_review
+
+    def new_transaction(self, sender, recipient, amount, public_key=None, signature=None, is_coinbase=False):
+        """
+        Creates a new transaction. Non-coinbase transactions must carry a
+        valid signature proving the sender authorized it (SECURITY FIX,
+        critical -- see the crypto section above). Flagged transactions are
+        held in a review queue rather than mined automatically (see
+        approve_pending_transaction/reject_pending_transaction).
+
+        Raises ValueError for any invalid input; callers (the Flask routes)
+        translate that into a 400 response.
+        """
+        if not is_coinbase:
+            if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+                raise ValueError("amount must be a number")
+            if not (0 < amount <= self.MAX_TRANSACTION_AMOUNT):
+                raise ValueError(f"amount must be greater than 0 and at most {self.MAX_TRANSACTION_AMOUNT}")
+            if not public_key or not signature:
+                raise ValueError("signed transactions require both public_key and signature")
+            if not verify_transaction_signature(sender, recipient, amount, signature, public_key):
+                raise ValueError("invalid signature: transaction was not signed by the claimed sender")
+
+        with self.lock:
+            history_before = self.all_transactions()
+            tx = {
+                "id": str(uuid4()),
+                "sender": sender,
+                "recipient": recipient,
+                "amount": amount,
+            }
+
+            is_anomaly, score, reason = self.anomaly_detector.score(tx, history_before)
+            tx["flagged"] = is_anomaly
+            tx["anomaly_score"] = round(score, 4)
+            tx["anomaly_reason"] = reason
+
+            if is_anomaly:
+                self.flagged_transactions.append(tx)
+
+            if is_anomaly and not is_coinbase:
+                self.pending_review.append(tx)
+                return {
+                    "transaction_id": tx["id"],
+                    "block_index": None,
+                    "flagged": True,
+                    "anomaly_score": round(score, 4),
+                    "anomaly_reason": reason,
+                    "status": "held_for_review",
+                }
+
+            self.current_transactions.append(tx)
+            return {
+                "transaction_id": tx["id"],
+                "block_index": self.last_block["index"] + 1,
+                "flagged": is_anomaly,
+                "anomaly_score": round(score, 4),
+                "anomaly_reason": reason,
+                "status": "accepted",
+            }
+
+    def approve_pending_transaction(self, tx_id):
+        """A reviewer (node operator) clears a flagged transaction to be mined."""
+        with self.lock:
+            for i, tx in enumerate(self.pending_review):
+                if tx["id"] == tx_id:
+                    self.current_transactions.append(self.pending_review.pop(i))
+                    return True
+            return False
+
+    def reject_pending_transaction(self, tx_id):
+        """A reviewer discards a flagged transaction; it never gets mined."""
+        with self.lock:
+            for i, tx in enumerate(self.pending_review):
+                if tx["id"] == tx_id:
+                    self.pending_review.pop(i)
+                    return True
+            return False
+
+    def proof_of_work(self, last_proof, difficulty):
+        proof = 0
+        while self.valid_proof(last_proof, proof, difficulty) is False:
+            proof += 1
+        return proof
+
+    def register_node(self, address):
+        """
+        Add a new node to the list of nodes.
+        Raises ValueError if the address is malformed or resolves to a
+        private/internal address (see is_safe_node_address above).
+        """
+        parsed_url = urlparse(address)
+        if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+            raise ValueError(f"invalid node address: {address!r}")
+        if not is_safe_node_address(parsed_url.netloc):
+            raise ValueError(f"refusing to register node with internal/private address: {address!r}")
+        self.nodes.add(parsed_url.netloc)
+
+    def valid_chain(self, chain):
+        last_block = chain[0]
+        current_index = 1
+
+        while current_index < len(chain):
+            block = chain[current_index]
+            # SECURITY FIX (medium): the original code printed full block
+            # contents -- including every transaction -- to stdout. That
+            # leaks transaction data into logs with no access control.
+            # Log only identifying metadata instead.
+            logger.debug("Validating block %s against previous block %s", block.get("index"), last_block.get("index"))
+
+            if block["previous_hash"] != self.hash(last_block):
+                return False
+
+            difficulty = block.get("difficulty", 4)
+            if not self.valid_proof(last_block["proof"], block["proof"], difficulty):
+                return False
+
+            last_block = block
+            current_index += 1
+
+        return True
+
+    def resolve_conflicts(self):
+        neighbours = self.nodes
+        new_chain = None
+        max_length = len(self.chain)
+
+        for node in neighbours:
+            try:
+                response = requests.get(f"http://{node}/chain", timeout=5)
+            except requests.RequestException as exc:
+                logger.warning("Could not reach node %s: %s", node, exc)
+                continue
+
+            if response.status_code == 200:
+                json_data = response.json()
+                length = json_data["length"]
+                chain = json_data["chain"]
+
+                if length > max_length and self.valid_chain(chain):
+                    max_length = length
+                    new_chain = chain
+
+        if new_chain:
+            with self.lock:
+                self.chain = new_chain
+            return True
+
+        return False
+
+    @property
+    def last_block(self):
+        return self.chain[-1]
+
+    @staticmethod
+    def valid_proof(last_proof, proof, difficulty=4):
+        guess = f"{last_proof}{proof}".encode()
+        guess_hash = hashlib.sha256(guess).hexdigest()
+        return guess_hash[:difficulty] == "0" * difficulty
+
+    @staticmethod
+    def hash(block):
+        block_string = json.dumps(block, sort_keys=True).encode()
+        return hashlib.sha256(block_string).hexdigest()
+
+
+# Instantiate our Node
+app = Flask(__name__)
+
+node_identifier = str(uuid4()).replace("-", "")
+
+blockchain = Blockchain()
+
+
+@app.route("/mine", methods=["GET"])
+@require_api_key
+@rate_limited(mine_limiter)
+def mine():
+    last_block = blockchain.last_block
+    last_proof = last_block["proof"]
+
+    difficulty = blockchain.difficulty_predictor.predict_next_difficulty(blockchain.current_difficulty)
+    blockchain.current_difficulty = difficulty
+
+    start = time()
+    proof = blockchain.proof_of_work(last_proof, difficulty)
+    elapsed = time() - start
+    blockchain.difficulty_predictor.record(difficulty, elapsed)
+
+    # Coinbase/reward transaction: this is the node itself minting a block
+    # reward, not a user-submitted transfer, so it's exempt from signature
+    # verification -- but note it's only reachable from inside this
+    # authenticated, rate-limited route, not from /transactions/new.
+    blockchain.new_transaction(sender="0", recipient=node_identifier, amount=1, is_coinbase=True)
+
+    block = blockchain.new_block(proof, difficulty=difficulty)
+
+    response = {
+        "message": "New Block Forged",
+        "index": block["index"],
+        "transactions": block["transactions"],
+        "proof": block["proof"],
+        "previous_hash": block["previous_hash"],
+        "difficulty": difficulty,
+        "mining_seconds": round(elapsed, 4),
+    }
+    return jsonify(response), 200
+
+
+@app.route("/wallet/new", methods=["GET"])
+def new_wallet():
+    """Generates a fresh ECDSA keypair + address for demo/testing use.
+    The private key is returned once and not stored server-side -- treat
+    it like any other secret; losing it means losing control of the address."""
+    priv_pem, pub_pem, address = generate_keypair()
+    return jsonify({
+        "address": address,
+        "public_key": pub_pem,
+        "private_key": priv_pem,
+        "warning": "Store the private key yourself; this server does not persist it.",
+    }), 200
+
+
+@app.route("/transactions/new", methods=["POST"])
+@rate_limited(tx_limiter)
+def new_transaction():
+    values = request.get_json(silent=True) or {}
+
+    required = ["sender", "recipient", "amount", "public_key", "signature"]
+    if not all(k in values for k in required):
+        return jsonify({"error": f"Missing values, required fields: {required}"}), 400
+
+    try:
+        result = blockchain.new_transaction(
+            values["sender"],
+            values["recipient"],
+            values["amount"],
+            public_key=values["public_key"],
+            signature=values["signature"],
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    response = {
+        "message": f"Transaction {result['status']}",
+        "transaction_id": result["transaction_id"],
+        "flagged": result["flagged"],
+        "anomaly_score": result["anomaly_score"],
+        "anomaly_reason": result["anomaly_reason"],
+        "status": result["status"],
+    }
+    status_code = 202 if result["status"] == "held_for_review" else 201
+    return jsonify(response), status_code
+
+
+@app.route("/transactions/flagged", methods=["GET"])
+@require_api_key
+def flagged_transactions():
+    return jsonify({
+        "flagged_transactions": blockchain.flagged_transactions,
+        "count": len(blockchain.flagged_transactions),
+    }), 200
+
+
+@app.route("/transactions/pending", methods=["GET"])
+@require_api_key
+def pending_transactions():
+    return jsonify({
+        "pending_review": blockchain.pending_review,
+        "count": len(blockchain.pending_review),
+    }), 200
+
+
+@app.route("/transactions/approve/<tx_id>", methods=["POST"])
+@require_api_key
+def approve_transaction(tx_id):
+    if blockchain.approve_pending_transaction(tx_id):
+        return jsonify({"message": f"Transaction {tx_id} approved and queued for mining"}), 200
+    return jsonify({"error": f"No pending transaction with id {tx_id}"}), 404
+
+
+@app.route("/transactions/reject/<tx_id>", methods=["POST"])
+@require_api_key
+def reject_transaction(tx_id):
+    if blockchain.reject_pending_transaction(tx_id):
+        return jsonify({"message": f"Transaction {tx_id} rejected"}), 200
+    return jsonify({"error": f"No pending transaction with id {tx_id}"}), 404
+
+
+@app.route("/chain", methods=["GET"])
+def full_chain():
+    return jsonify({"chain": blockchain.chain, "length": len(blockchain.chain)}), 200
+
+
+@app.route("/nodes/register", methods=["POST"])
+@require_api_key
+def register_nodes():
+    values = request.get_json(silent=True) or {}
+
+    nodes = values.get("nodes")
+    if nodes is None:
+        return jsonify({"error": "Please supply a valid list of nodes"}), 400
+
+    registered, rejected = [], []
+    for node in nodes:
+        try:
+            blockchain.register_node(node)
+            registered.append(node)
+        except ValueError as exc:
+            rejected.append({"node": node, "reason": str(exc)})
+
+    response = {
+        "message": "Node registration processed",
+        "registered": registered,
+        "rejected": rejected,
+        "total_nodes": list(blockchain.nodes),
+    }
+    return jsonify(response), 201 if registered else 400
+
+
+@app.route("/nodes/resolve", methods=["GET"])
+@require_api_key
+def consensus():
+    replaced = blockchain.resolve_conflicts()
+
+    if replaced:
+        response = {"message": "Our chain was replaced", "new_chain": blockchain.chain}
+    else:
+        response = {"message": "Our chain is authoritative", "chain": blockchain.chain}
+
+    return jsonify(response), 200
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
