@@ -1,0 +1,640 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Ledger — Node Console</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=JetBrains+Mono:wght@400;500;700&display=swap');
+
+  :root{
+    --paper:#eef0e6;
+    --paper-line:#c9cdb8;
+    --panel:rgba(255,255,255,0.55);
+    --panel-solid:#f7f8f2;
+    --ink:#1c2b3a;
+    --ink-dim:#5a6b78;
+    --wax:#8a2f3a;
+    --wax-dark:#6c2129;
+    --gold:#a9812f;
+    --gold-dim:#c9a668;
+    --valid:#3f6b4a;
+    --invalid:#8a2f3a;
+    --pending:#a9812f;
+  }
+  *{box-sizing:border-box;}
+  html,body{margin:0;padding:0;}
+  body{
+    background: linear-gradient(var(--paper-line) 1px, transparent 1px);
+    background-size: 100% 2.1em;
+    background-color: var(--paper);
+    color:var(--ink);
+    font-family:'Source Serif 4', serif;
+    min-height:100vh;
+    padding-bottom:4em;
+  }
+  ::selection{ background: var(--gold-dim); color:var(--ink); }
+
+  a{color:var(--ink);}
+  button{ font-family:'JetBrains Mono', monospace; cursor:pointer; }
+  input, textarea{ font-family:'JetBrains Mono', monospace; }
+
+  :focus-visible{ outline:2px solid var(--gold); outline-offset:2px; }
+
+  .wrap{max-width:1180px;margin:0 auto;padding:2em 1.4em;}
+
+  /* ---------- header ---------- */
+  header{
+    display:flex; justify-content:space-between; align-items:flex-end; flex-wrap:wrap; gap:1em;
+    border-bottom:3px double var(--ink);
+    padding-bottom:1em; margin-bottom:1.4em;
+  }
+  header .title-block .eyebrow{
+    font-family:'JetBrains Mono', monospace; font-size:0.72em; letter-spacing:0.28em;
+    text-transform:uppercase; color:var(--gold); margin-bottom:0.3em;
+  }
+  header h1{ font-size:2.1em; margin:0; font-weight:700; }
+  header .node-id{ font-family:'JetBrains Mono', monospace; font-size:0.78em; color:var(--ink-dim); text-align:right; }
+  header .node-id .val{ color:var(--ink); }
+
+  /* ---------- connection bar ---------- */
+  .connbar{
+    display:flex; gap:0.7em; flex-wrap:wrap; align-items:center;
+    background:var(--panel); border:1px solid var(--paper-line); border-radius:3px;
+    padding:0.9em 1.1em; margin-bottom:1em;
+  }
+  .connbar .field{ display:flex; flex-direction:column; gap:0.25em; flex:1; min-width:180px; }
+  .connbar label{ font-size:0.68em; letter-spacing:0.12em; text-transform:uppercase; color:var(--ink-dim); }
+  .connbar input{
+    padding:0.5em 0.6em; border:1px solid var(--ink-dim); background:var(--paper); color:var(--ink);
+    border-radius:2px; font-size:0.88em;
+  }
+  .status-pill{
+    font-family:'JetBrains Mono', monospace; font-size:0.75em; padding:0.4em 0.85em;
+    border-radius:20px; border:1px solid currentColor; white-space:nowrap; display:flex; align-items:center; gap:0.4em;
+  }
+  .status-pill .dot{ width:7px;height:7px;border-radius:50%; background:currentColor; }
+  .status-pill.unset,.status-pill.checking{ color:var(--ink-dim); }
+  .status-pill.connected{ color:var(--valid); }
+  .status-pill.no-key{ color:var(--gold); }
+  .status-pill.error{ color:var(--invalid); }
+
+  .btn{
+    font-size:0.78em; letter-spacing:0.06em; text-transform:uppercase;
+    background:var(--ink); color:var(--paper); border:none; padding:0.65em 1.1em;
+    border-radius:2px; transition:background .15s ease, transform .1s ease;
+  }
+  .btn:hover:not(:disabled){ background:var(--wax-dark); }
+  .btn:active:not(:disabled){ transform:translateY(1px); }
+  .btn:disabled{ opacity:0.45; cursor:not-allowed; }
+  .btn.ghost{ background:transparent; color:var(--ink); border:1px solid var(--ink-dim); }
+  .btn.ghost:hover:not(:disabled){ border-color:var(--wax-dark); color:var(--wax-dark); background:transparent; }
+  .btn.small{ padding:0.4em 0.75em; font-size:0.7em; }
+
+  .notice{
+    font-size:0.85em; color:var(--ink-dim); background:var(--panel);
+    border-left:3px solid var(--gold); padding:0.8em 1em; border-radius:2px; margin-bottom:1.4em; line-height:1.55;
+  }
+  .notice strong{ color:var(--ink); }
+
+  .error-banner{
+    display:none; font-family:'JetBrains Mono', monospace; font-size:0.82em; color:#fff;
+    background:var(--wax-dark); padding:0.7em 1em; border-radius:2px; margin-bottom:1.2em;
+  }
+  .error-banner.show{ display:block; }
+
+  /* ---------- stats strip ---------- */
+  .stats{
+    display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); gap:1px;
+    background:var(--paper-line); border:1px solid var(--paper-line); border-radius:3px; overflow:hidden;
+    margin-bottom:1.4em;
+  }
+  .stat{ background:var(--panel-solid); padding:0.9em 1em; }
+  .stat .n{ font-family:'JetBrains Mono', monospace; font-size:1.5em; font-weight:700; color:var(--ink); line-height:1; }
+  .stat .l{ font-size:0.68em; letter-spacing:0.1em; text-transform:uppercase; color:var(--ink-dim); margin-top:0.35em; }
+
+  /* ---------- panel grid ---------- */
+  .grid2{ display:grid; grid-template-columns:1fr 1fr; gap:1.2em; margin-bottom:1.4em; }
+  @media (max-width:820px){ .grid2{ grid-template-columns:1fr; } }
+
+  .panel{
+    background:var(--panel); border:1px solid var(--paper-line); border-radius:3px; padding:1.1em 1.3em;
+  }
+  .panel h2{
+    font-size:0.78em; letter-spacing:0.14em; text-transform:uppercase; color:var(--gold);
+    margin:0 0 0.9em; display:flex; align-items:center; justify-content:space-between;
+    font-family:'JetBrains Mono', monospace; font-weight:700;
+  }
+  .panel h2 .count{ background:var(--ink); color:var(--paper); border-radius:10px; padding:0.1em 0.6em; font-size:0.9em; }
+
+  /* ---------- wallet panel ---------- */
+  .wallet-empty{ font-size:0.9em; color:var(--ink-dim); line-height:1.6; }
+  .wallet-card{ font-size:0.85em; }
+  .wallet-card .addr{
+    font-family:'JetBrains Mono', monospace; background:var(--panel-solid); border:1px dashed var(--ink-dim);
+    padding:0.5em 0.7em; border-radius:2px; word-break:break-all; font-size:0.82em; margin:0.4em 0 0.8em;
+  }
+  .wallet-actions{ display:flex; gap:0.5em; flex-wrap:wrap; }
+
+  /* ---------- tx form ---------- */
+  .tx-form .row{ display:flex; gap:0.6em; margin-bottom:0.7em; flex-wrap:wrap; }
+  .tx-form .field{ flex:1; min-width:140px; display:flex; flex-direction:column; gap:0.3em; }
+  .tx-form label{ font-size:0.68em; letter-spacing:0.1em; text-transform:uppercase; color:var(--ink-dim); }
+  .tx-form input{
+    padding:0.55em 0.6em; border:1px solid var(--ink-dim); background:var(--paper); color:var(--ink); border-radius:2px;
+  }
+  .tx-result{ margin-top:0.7em; font-size:0.82em; padding:0.6em 0.8em; border-radius:2px; display:none; }
+  .tx-result.show{ display:block; }
+  .tx-result.accepted{ background:rgba(63,107,74,0.12); color:var(--valid); border:1px solid var(--valid); }
+  .tx-result.held_for_review{ background:rgba(169,129,47,0.14); color:var(--gold); border:1px solid var(--gold); }
+  .tx-result.err{ background:rgba(138,47,58,0.12); color:var(--invalid); border:1px solid var(--invalid); }
+
+  /* ---------- review rows ---------- */
+  .review-list{ max-height:280px; overflow-y:auto; }
+  .review-row{
+    border-bottom:1px solid var(--paper-line); padding:0.7em 0; font-size:0.82em;
+  }
+  .review-row:last-child{ border-bottom:none; }
+  .review-row .top{ display:flex; justify-content:space-between; align-items:baseline; gap:0.5em; }
+  .review-row .amt{ font-family:'JetBrains Mono', monospace; font-weight:700; }
+  .review-row .meta{ font-family:'JetBrains Mono', monospace; color:var(--ink-dim); font-size:0.9em; margin:0.25em 0; word-break:break-all; }
+  .review-row .reason{ font-style:italic; color:var(--ink-dim); font-size:0.92em; }
+  .review-row .actions{ margin-top:0.4em; display:flex; gap:0.5em; }
+  .seal{ display:inline-block; width:0.65em;height:0.65em;border-radius:50%; margin-right:0.4em; }
+  .seal.pending{ background:var(--pending); }
+  .seal.flagged{ background:var(--wax); }
+  .empty-row{ font-size:0.85em; color:var(--ink-dim); font-style:italic; padding:0.6em 0; }
+
+  /* ---------- chain strip ---------- */
+  .chain-strip{ display:flex; gap:0; overflow-x:auto; padding-bottom:0.6em; }
+  .chain-block{
+    flex:0 0 auto; width:230px; background:var(--panel-solid); border:1px solid var(--paper-line); border-left:5px solid var(--valid);
+    border-radius:2px; padding:0.9em 1em; margin-right:0; cursor:pointer;
+  }
+  .chain-link{ flex:0 0 auto; width:28px; display:flex; align-items:center; justify-content:center; color:var(--ink-dim); font-family:'JetBrains Mono',monospace; }
+  .chain-block .idx{ font-family:'JetBrains Mono', monospace; font-weight:700; color:var(--gold); font-size:0.85em; }
+  .chain-block .ts{ font-size:0.72em; color:var(--ink-dim); margin:0.2em 0 0.5em; }
+  .chain-block .row{ font-family:'JetBrains Mono', monospace; font-size:0.72em; color:var(--ink-dim); display:flex; justify-content:space-between; margin-top:0.15em; }
+  .chain-block .row .v{ color:var(--ink); }
+  .chain-block .hash{ font-family:'JetBrains Mono', monospace; font-size:0.7em; word-break:break-all; margin-top:0.5em; color:var(--ink-dim); }
+  .chain-block-detail{ display:none; font-size:0.75em; margin-top:0.6em; border-top:1px dashed var(--paper-line); padding-top:0.5em; }
+  .chain-block-detail.show{ display:block; }
+  .chain-block-detail .tx{ font-family:'JetBrains Mono', monospace; margin-bottom:0.3em; word-break:break-all; }
+
+  footer{
+    text-align:center; margin-top:2em; font-family:'JetBrains Mono', monospace; font-size:0.7em;
+    color:var(--ink-dim); letter-spacing:0.03em;
+  }
+
+  @media (prefers-reduced-motion: no-preference){
+    .btn, .chain-block{ transition: all .15s ease; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <div class="title-block">
+      <div class="eyebrow">Node Console · client-side signing, zero custody</div>
+      <h1>The Ledger</h1>
+    </div>
+    <div class="node-id" id="nodeIdBox" style="display:none;">
+      node id<br><span class="val" id="nodeIdVal">—</span>
+    </div>
+  </header>
+
+  <div class="notice">
+    <strong>Before you connect:</strong> this page must reach a running instance of the Flask backend
+    (<code>blockchain_ai_patched.py</code>, e.g. via <code>docker compose up</code>). If you're viewing this inside
+    a chat preview, that preview likely can't reach <code>localhost</code> on your machine — download this file and
+    open it directly in your browser (or serve it) alongside the backend instead. Your private key is generated in
+    this browser tab, kept only in memory, and is never sent anywhere — refreshing the page discards it unless you
+    export it first.
+  </div>
+
+  <div class="error-banner" id="errorBanner"></div>
+
+  <div class="connbar">
+    <div class="field">
+      <label for="apiBaseInput">API base URL</label>
+      <input type="text" id="apiBaseInput" value="http://localhost:5001" spellcheck="false">
+    </div>
+    <div class="field">
+      <label for="apiKeyInput">X-API-Key</label>
+      <input type="password" id="apiKeyInput" placeholder="node operator key" spellcheck="false">
+    </div>
+    <button class="btn" id="connectBtn">Connect</button>
+    <button class="btn ghost" id="refreshBtn">Refresh</button>
+    <span class="status-pill unset" id="statusPill"><span class="dot"></span><span id="statusText">not connected</span></span>
+  </div>
+
+  <div class="stats" id="statsStrip" style="display:none;"></div>
+
+  <div class="grid2">
+    <div class="panel">
+      <h2>Wallet</h2>
+      <div id="walletEmpty" class="wallet-empty">
+        No wallet yet. Generate one to sign transactions — the key pair is created right here with the browser's
+        built-in crypto, using the P-256 curve so no external library is needed.
+        <div style="margin-top:0.8em;">
+          <button class="btn" id="genWalletBtn">Generate wallet</button>
+          <label class="btn ghost small" style="display:inline-block;">
+            Import wallet file
+            <input type="file" id="importWalletInput" accept="application/json" style="display:none;">
+          </label>
+        </div>
+      </div>
+      <div id="walletCard" class="wallet-card" style="display:none;">
+        <div>address</div>
+        <div class="addr" id="walletAddr"></div>
+        <div class="wallet-actions">
+          <button class="btn ghost small" id="exportWalletBtn">Export wallet (.json)</button>
+          <button class="btn ghost small" id="regenWalletBtn">Generate new wallet</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>New transaction</h2>
+      <div class="tx-form">
+        <div class="row">
+          <div class="field">
+            <label for="txRecipient">Recipient address</label>
+            <input type="text" id="txRecipient" placeholder="any recipient string">
+          </div>
+          <div class="field" style="max-width:140px;">
+            <label for="txAmount">Amount</label>
+            <input type="text" id="txAmount" placeholder="e.g. 3.5" inputmode="decimal">
+          </div>
+        </div>
+        <button class="btn" id="submitTxBtn">Sign &amp; submit</button>
+        <div class="tx-result" id="txResult"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <div class="panel">
+      <h2>Held for review <span class="count" id="pendingCount">0</span></h2>
+      <div class="review-list" id="pendingList"><div class="empty-row">Nothing held right now.</div></div>
+    </div>
+    <div class="panel">
+      <h2>Flagged log (audit) <span class="count" id="flaggedCount">0</span></h2>
+      <div class="review-list" id="flaggedList"><div class="empty-row">Nothing flagged yet.</div></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>
+      Chain
+      <button class="btn small" id="mineBtn" style="text-transform:none; letter-spacing:0.02em;">⛏ Mine block</button>
+    </h2>
+    <div class="chain-strip" id="chainStrip"><div class="empty-row">Connect to load the chain.</div></div>
+  </div>
+
+  <footer>every signature is real ECDSA P-256, computed in your browser via Web Crypto · nothing here is custodial</footer>
+</div>
+
+<script>
+/* =========================================================================
+   State — everything lives in memory only. No localStorage/sessionStorage:
+   the wallet's private key is deliberately never persisted by this page.
+   ========================================================================= */
+const state = {
+  apiBase: 'http://localhost:5001',
+  apiKey: '',
+  wallet: null,       // { privateKey, publicKey, publicKeyPem, address }
+  chainBlocks: [],
+  pending: [],
+  flagged: [],
+  autoRefreshTimer: null,
+};
+
+/* =========================================================================
+   Crypto helpers
+   ========================================================================= */
+function bufToBase64(buf){
+  let binary = '';
+  const bytes = new Uint8Array(buf);
+  for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+function bufToHex(buf){
+  return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+function wrapPem(b64, label){
+  const lines = b64.match(/.{1,64}/g) || [b64];
+  return `-----BEGIN ${label}-----\n${lines.join('\n')}\n-----END ${label}-----\n`;
+}
+async function sha256Hex(str){
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+  return bufToHex(digest);
+}
+
+// Turns a Web Crypto key pair into the shape the rest of the app uses:
+// an exported SPKI PEM (the exact string sent to the backend as
+// public_key) and an address derived the same way the backend derives
+// it -- sha256(pem string), first 40 hex chars. Because both sides hash
+// whatever PEM string is actually transmitted, this matches the backend
+// automatically without needing byte-identical PEM formatting conventions
+// across languages.
+async function deriveWallet(keyPair){
+  const spki = await crypto.subtle.exportKey('spki', keyPair.publicKey);
+  const publicKeyPem = wrapPem(bufToBase64(spki), 'PUBLIC KEY');
+  const address = (await sha256Hex(publicKeyPem)).slice(0, 40);
+  return { privateKey: keyPair.privateKey, publicKey: keyPair.publicKey, publicKeyPem, address };
+}
+
+async function generateWallet(){
+  const keyPair = await crypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']
+  );
+  state.wallet = await deriveWallet(keyPair);
+  renderWallet();
+}
+
+async function importWalletFile(file){
+  const parsed = JSON.parse(await file.text());
+  const privateKey = await crypto.subtle.importKey(
+    'jwk', parsed.jwkPriv, { name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign']
+  );
+  const publicKey = await crypto.subtle.importKey(
+    'jwk', parsed.jwkPub, { name: 'ECDSA', namedCurve: 'P-256' }, true, ['verify']
+  );
+  state.wallet = await deriveWallet({ privateKey, publicKey });
+  renderWallet();
+}
+
+async function exportWallet(){
+  if (!state.wallet) return;
+  const jwkPriv = await crypto.subtle.exportKey('jwk', state.wallet.privateKey);
+  const jwkPub = await crypto.subtle.exportKey('jwk', state.wallet.publicKey);
+  const blob = new Blob([JSON.stringify({ jwkPriv, jwkPub }, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `ledger-wallet-${state.wallet.address.slice(0, 10)}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+// Signs the exact same delimited string the backend verifies against --
+// see the backend's _tx_signing_payload for why this isn't JSON. Output
+// is raw r||s hex (Web Crypto's native ECDSA format), which is what the
+// backend's verify_transaction_signature now expects directly.
+async function signTransactionPayload(sender, recipient, amountStr, privateKey){
+  const data = new TextEncoder().encode(`${sender}|${recipient}|${amountStr}`);
+  const sigBuf = await crypto.subtle.sign({ name: 'ECDSA', hash: { name: 'SHA-256' } }, privateKey, data);
+  return bufToHex(sigBuf);
+}
+
+/* =========================================================================
+   API helper
+   ========================================================================= */
+async function apiFetch(path, { method = 'GET', body = null, needsKey = false } = {}){
+  const headers = {};
+  if (body) headers['Content-Type'] = 'application/json';
+  if (needsKey) headers['X-API-Key'] = state.apiKey;
+  const res = await fetch(state.apiBase + path, {
+    method, headers, body: body ? JSON.stringify(body) : undefined
+  });
+  let data = null;
+  try { data = await res.json(); } catch (e) { /* empty body */ }
+  if (!res.ok) {
+    const msg = (data && (data.error || data.description || data.message)) || `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+  return data;
+}
+
+/* =========================================================================
+   Rendering
+   ========================================================================= */
+function setStatus(cls, text){
+  const pill = document.getElementById('statusPill');
+  pill.className = 'status-pill ' + cls;
+  document.getElementById('statusText').textContent = text;
+}
+function showError(msg){
+  const el = document.getElementById('errorBanner');
+  if (!msg) { el.classList.remove('show'); return; }
+  el.textContent = '⚠ ' + msg;
+  el.classList.add('show');
+}
+
+function renderWallet(){
+  const empty = document.getElementById('walletEmpty');
+  const card = document.getElementById('walletCard');
+  if (!state.wallet) { empty.style.display = 'block'; card.style.display = 'none'; return; }
+  empty.style.display = 'none';
+  card.style.display = 'block';
+  document.getElementById('walletAddr').textContent = state.wallet.address;
+}
+
+function renderStats(summary){
+  const strip = document.getElementById('statsStrip');
+  if (!summary) { strip.style.display = 'none'; return; }
+  strip.style.display = 'grid';
+  const stats = [
+    ['chain_length', 'Blocks'],
+    ['current_difficulty', 'Difficulty'],
+    ['mempool_size', 'Mempool'],
+    ['pending_review_count', 'Pending'],
+    ['flagged_total_count', 'Flagged (all time)'],
+    ['peer_count', 'Peers'],
+  ];
+  strip.innerHTML = stats.map(([key, label]) =>
+    `<div class="stat"><div class="n">${summary[key]}</div><div class="l">${label}</div></div>`
+  ).join('');
+
+  document.getElementById('nodeIdBox').style.display = 'block';
+  document.getElementById('nodeIdVal').textContent = summary.node_id.slice(0, 12) + '…';
+}
+
+function shortHash(h){ return h ? h.slice(0, 14) + '…' : ''; }
+function shortAddr(a){ return a ? (a.length > 16 ? a.slice(0, 10) + '…' : a) : ''; }
+
+function renderChain(){
+  const strip = document.getElementById('chainStrip');
+  if (!state.chainBlocks.length) { strip.innerHTML = '<div class="empty-row">No blocks yet.</div>'; return; }
+
+  strip.innerHTML = state.chainBlocks.map((b, i) => {
+    const txRows = (b.transactions || []).map(t =>
+      `<div class="tx">${shortAddr(t.sender)} → ${shortAddr(t.recipient)} : ${t.amount}${t.flagged ? ' 🚩' : ''}</div>`
+    ).join('') || '<div class="tx">(no transactions)</div>';
+
+    const link = i > 0 ? `<div class="chain-link">→</div>` : '';
+    return `${link}<div class="chain-block" data-idx="${i}">
+        <div class="idx">Block ${b.index}${b.index === 0 ? ' · genesis' : ''}</div>
+        <div class="ts">${b.timestamp === 'genesis' ? 'genesis' : new Date(b.timestamp * 1000).toLocaleString()}</div>
+        <div class="row"><span>txs</span><span class="v">${(b.transactions || []).length}</span></div>
+        <div class="row"><span>difficulty</span><span class="v">${b.difficulty}</span></div>
+        <div class="hash">tx hash ${shortHash(b.transactions_hash)}</div>
+        <div class="hash">prev ${shortHash(b.previous_hash)}</div>
+        <div class="chain-block-detail" id="detail-${i}">${txRows}</div>
+      </div>`;
+  }).join('');
+
+  strip.querySelectorAll('.chain-block').forEach(el => {
+    el.addEventListener('click', () => {
+      document.getElementById('detail-' + el.dataset.idx).classList.toggle('show');
+    });
+  });
+}
+
+function renderReviewList(containerId, items, { withActions }){
+  const el = document.getElementById(containerId);
+  if (!items || !items.length) {
+    el.innerHTML = `<div class="empty-row">${withActions ? 'Nothing held right now.' : 'Nothing flagged yet.'}</div>`;
+    return;
+  }
+  el.innerHTML = items.map(tx => `
+    <div class="review-row">
+      <div class="top">
+        <span><span class="seal ${withActions ? 'pending' : 'flagged'}"></span>${shortAddr(tx.sender)} → ${shortAddr(tx.recipient)}</span>
+        <span class="amt">${tx.amount}</span>
+      </div>
+      <div class="meta">score ${tx.anomaly_score}</div>
+      <div class="reason">${tx.anomaly_reason}</div>
+      ${withActions ? `
+        <div class="actions">
+          <button class="btn small" data-approve="${tx.id}">Approve</button>
+          <button class="btn ghost small" data-reject="${tx.id}">Reject</button>
+        </div>` : ''}
+    </div>
+  `).join('');
+
+  if (withActions) {
+    el.querySelectorAll('[data-approve]').forEach(btn =>
+      btn.addEventListener('click', () => approveTx(btn.dataset.approve)));
+    el.querySelectorAll('[data-reject]').forEach(btn =>
+      btn.addEventListener('click', () => rejectTx(btn.dataset.reject)));
+  }
+}
+
+/* =========================================================================
+   Actions
+   ========================================================================= */
+async function refreshAll(){
+  setStatus('checking', 'checking…');
+  try {
+    const chainData = await apiFetch('/chain'); // public, no key needed
+    state.chainBlocks = chainData.chain;
+    renderChain();
+
+    if (state.apiKey) {
+      const [summary, pending, flagged] = await Promise.all([
+        apiFetch('/dashboard/summary', { needsKey: true }),
+        apiFetch('/transactions/pending', { needsKey: true }),
+        apiFetch('/transactions/flagged', { needsKey: true }),
+      ]);
+      renderStats(summary);
+      state.pending = pending.pending_review;
+      state.flagged = flagged.flagged_transactions;
+      document.getElementById('pendingCount').textContent = pending.count;
+      document.getElementById('flaggedCount').textContent = flagged.count;
+      renderReviewList('pendingList', state.pending, { withActions: true });
+      renderReviewList('flaggedList', [...state.flagged].reverse(), { withActions: false });
+      setStatus('connected', 'connected');
+    } else {
+      renderStats(null);
+      setStatus('no-key', 'connected · no API key (read-only)');
+    }
+    showError(null);
+  } catch (err) {
+    setStatus('error', 'connection error');
+    showError(err.message);
+  }
+}
+
+async function mineBlock(){
+  const btn = document.getElementById('mineBtn');
+  btn.disabled = true;
+  try {
+    await apiFetch('/mine', { needsKey: true });
+    await refreshAll();
+  } catch (err) {
+    showError(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function approveTx(id){
+  try { await apiFetch(`/transactions/approve/${id}`, { method: 'POST', needsKey: true }); await refreshAll(); }
+  catch (err) { showError(err.message); }
+}
+async function rejectTx(id){
+  try { await apiFetch(`/transactions/reject/${id}`, { method: 'POST', needsKey: true }); await refreshAll(); }
+  catch (err) { showError(err.message); }
+}
+
+async function submitTransaction(){
+  const resultEl = document.getElementById('txResult');
+  const recipient = document.getElementById('txRecipient').value.trim();
+  const amountStr = document.getElementById('txAmount').value.trim();
+
+  resultEl.className = 'tx-result show';
+  try {
+    if (!state.wallet) throw new Error('Generate or import a wallet first.');
+    if (!recipient) throw new Error('Enter a recipient address.');
+    if (!/^\d+(\.\d+)?$/.test(amountStr) || Number(amountStr) <= 0) {
+      throw new Error('Enter a valid positive amount, e.g. 3.5');
+    }
+
+    const signature = await signTransactionPayload(state.wallet.address, recipient, amountStr, state.wallet.privateKey);
+    const result = await apiFetch('/transactions/new', {
+      method: 'POST',
+      body: {
+        sender: state.wallet.address,
+        recipient,
+        amount: amountStr,
+        public_key: state.wallet.publicKeyPem,
+        signature,
+      },
+    });
+
+    resultEl.classList.add(result.status);
+    resultEl.textContent = result.status === 'held_for_review'
+      ? `Held for review — ${result.anomaly_reason} (score ${result.anomaly_score})`
+      : `Accepted — transaction ${result.transaction_id.slice(0, 8)}… queued for the next block`;
+
+    document.getElementById('txAmount').value = '';
+    await refreshAll();
+  } catch (err) {
+    resultEl.classList.add('err');
+    resultEl.textContent = err.message;
+  }
+}
+
+/* =========================================================================
+   Wiring
+   ========================================================================= */
+document.getElementById('genWalletBtn').addEventListener('click', generateWallet);
+document.getElementById('regenWalletBtn').addEventListener('click', () => {
+  if (confirm('Generate a new wallet? Your current address will no longer be usable unless you exported it.')) {
+    generateWallet();
+  }
+});
+document.getElementById('exportWalletBtn').addEventListener('click', exportWallet);
+document.getElementById('importWalletInput').addEventListener('change', (e) => {
+  if (e.target.files[0]) importWalletFile(e.target.files[0]).catch(err => showError('Import failed: ' + err.message));
+});
+
+document.getElementById('submitTxBtn').addEventListener('click', submitTransaction);
+document.getElementById('mineBtn').addEventListener('click', mineBlock);
+
+document.getElementById('connectBtn').addEventListener('click', () => {
+  state.apiBase = document.getElementById('apiBaseInput').value.trim().replace(/\/$/, '');
+  state.apiKey = document.getElementById('apiKeyInput').value;
+  if (state.autoRefreshTimer) clearInterval(state.autoRefreshTimer);
+  refreshAll();
+  state.autoRefreshTimer = setInterval(refreshAll, 8000);
+});
+document.getElementById('refreshBtn').addEventListener('click', refreshAll);
+
+renderWallet();
+</script>
+</body>
+</html>
